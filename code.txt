@@ -1,0 +1,975 @@
+import subprocess, sys
+subprocess.run([sys.executable, '-m', 'pip', 'install',
+    'torch', 'torchvision', '--index-url', 'https://download.pytorch.org/whl/cu118', '--quiet'])
+subprocess.run([sys.executable, '-m', 'pip', 'install',
+    'opencv-python', 'scikit-learn', 'matplotlib', 'seaborn', 'pandas', 'Pillow', '--quiet'])
+print('✅ All dependencies installed!')
+import os, cv2, json, time, warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import seaborn as sns
+from pathlib import Path
+warnings.filterwarnings('ignore')
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.cuda.amp import GradScaler, autocast
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from torchvision.models import efficientnet_b0, EfficientNet_B0_Weights
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score,
+    f1_score, cohen_kappa_score, confusion_matrix, classification_report
+)
+
+# ── GPU memory management ──────────────────────────
+torch.backends.cudnn.benchmark     = True   # Faster convolutions
+torch.backends.cuda.matmul.allow_tf32 = True
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f'✅ Imports done!')
+print(f'🖥️  Device : {device}')
+if device.type == 'cuda':
+    print(f'🎮 GPU    : {torch.cuda.get_device_name(0)}')
+    vram = torch.cuda.get_device_properties(0).total_memory / 1e9
+    print(f'💾 VRAM   : {vram:.1f} GB')
+    if vram < 5:
+        print('⚠️  Low VRAM detected — optimized settings will be applied automatically!')
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ✏️  YOUR PATHS
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+TRAIN_IMG = r'D:\diabetic ratinopathy\archive\train_images\train_images'
+TRAIN_CSV = r'D:\diabetic ratinopathy\archive\train.csv'
+VAL_IMG   = r'D:\diabetic ratinopathy\archive\val_images\val_images'
+VAL_CSV   = r'D:\diabetic ratinopathy\archive\valid.csv'
+TEST_IMG  = r'D:\diabetic ratinopathy\archive\test_images\test_images'
+TEST_CSV  = r'D:\diabetic ratinopathy\archive\test.csv'
+CKPT_DIR  = r'C:\Users\Shantanu\OneDrive\Desktop\Claude\Diabetic Retinopathy Project\checkpoints'
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+CONFIG = {
+    # ── Image size ────────────────────────────
+    # 224 instead of 512 → saves ~5x VRAM
+    'target_size'     : 224,
+
+    # ── Batch size ────────────────────────────
+    # 8 is safe for GTX 1650 at 224x224
+    # Drop to 4 if you still get OOM errors
+    'batch_size'      : 8,
+
+    # ── Workers ───────────────────────────────
+    # 0 = main process only (safe on Windows)
+    'num_workers'     : 0,
+
+    'num_classes'     : 5,
+
+    # ── Epochs ────────────────────────────────
+    # Reduced but still enough to converge
+    'stage1_epochs'   : 10,
+    'stage1_lr'       : 3e-4,
+    'stage2_epochs'   : 8,
+    'stage2_lr'       : 1e-4,
+    'stage3_epochs'   : 10,
+    'stage3_lr_cnn'   : 1e-5,
+    'stage3_lr_trans' : 1e-4,
+
+    'weight_decay'    : 1e-4,
+    'grad_clip'       : 1.0,
+
+    # ── Gradient accumulation ─────────────────
+    # Simulates batch_size=32 while only using
+    # batch_size=8 worth of VRAM
+    'accum_steps'     : 4,
+
+    # ── Model size ────────────────────────────
+    # EfficientNet-B0 instead of B3 (~5M vs 12M params)
+    # embed_dim 256 instead of 512
+    # num_layers 2 instead of 4 transformer blocks
+    'embed_dim'       : 256,
+    'num_heads'       : 4,
+    'num_layers'      : 2,
+}
+
+for d in [CKPT_DIR, f'{CKPT_DIR}/plots', f'{CKPT_DIR}/gradcam']:
+    Path(d).mkdir(parents=True, exist_ok=True)
+
+# Verify paths
+all_ok = True
+for name, path in [('Train images', TRAIN_IMG), ('Train CSV', TRAIN_CSV),
+                    ('Val images',   VAL_IMG),   ('Val CSV',   VAL_CSV),
+                    ('Test images',  TEST_IMG),  ('Test CSV',  TEST_CSV)]:
+    ok     = Path(path).exists()
+    all_ok = all_ok and ok
+    print(f'{"✅" if ok else "❌ NOT FOUND"}  {name}: {path}')
+
+print()
+print('⚡ GTX 1650 Optimizations Applied:')
+print(f'   Image size    : 224×224  (was 512×512)')
+print(f'   Batch size    : {CONFIG["batch_size"]}         (was 16, effective={CONFIG["batch_size"]*CONFIG["accum_steps"]} via grad accum)')
+print(f'   Backbone      : EfficientNet-B0  (was B3)')
+print(f'   Embed dim     : {CONFIG["embed_dim"]}       (was 512)')
+print(f'   Transformer   : {CONFIG["num_layers"]} blocks     (was 4)')
+print(f'   Num workers   : 0         (safe for Windows)')
+print(f'   Mixed precision (AMP): ✅')
+def crop_circular(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return image
+    largest = max(contours, key=cv2.contourArea)
+    (cx, cy), radius = cv2.minEnclosingCircle(largest)
+    cx, cy, radius = int(cx), int(cy), int(radius)
+    mask = np.zeros_like(gray)
+    cv2.circle(mask, (cx, cy), radius, 255, -1)
+    result = cv2.bitwise_and(image, image, mask=mask)
+    x1, y1 = max(cx-radius,0), max(cy-radius,0)
+    x2, y2 = min(cx+radius,image.shape[1]), min(cy+radius,image.shape[0])
+    return result[y1:y2, x1:x2]
+
+def extract_green_channel(image):
+    g = image[:, :, 1]
+    return cv2.merge([g, g, g])
+
+def apply_clahe(image, clip_limit=2.0, tile_grid=8):
+    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(tile_grid, tile_grid))
+    return cv2.merge([clahe.apply(ch) for ch in cv2.split(image)])
+
+def sharpen(image, sigma=10.0, strength=0.4):
+    blurred = cv2.GaussianBlur(image, (0,0), sigma)
+    return np.clip(cv2.addWeighted(image, 1+strength, blurred, -strength, 0), 0, 255).astype(np.uint8)
+
+def preprocess_image(img_path, target_size=224):
+    image = cv2.imread(str(img_path))
+    if image is None:
+        raise FileNotFoundError(f'Cannot read: {img_path}')
+    image = crop_circular(image)
+    image = extract_green_channel(image)
+    image = apply_clahe(image)
+    image = sharpen(image)
+    image = cv2.resize(image, (target_size, target_size), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+# Visual test
+sample_images = list(Path(TRAIN_IMG).glob('*.png'))[:4]
+fig, axes = plt.subplots(2, 4, figsize=(16, 7))
+fig.suptitle(f'Preprocessing: Original vs Processed ({CONFIG["target_size"]}×{CONFIG["target_size"]})', fontsize=13, fontweight='bold')
+for i, p in enumerate(sample_images):
+    orig = cv2.cvtColor(cv2.imread(str(p)), cv2.COLOR_BGR2RGB)
+    proc = preprocess_image(str(p), CONFIG['target_size'])
+    axes[0,i].imshow(orig);  axes[0,i].set_title('Original'); axes[0,i].axis('off')
+    axes[1,i].imshow(proc);  axes[1,i].set_title('Processed'); axes[1,i].axis('off')
+plt.tight_layout()
+plt.savefig(f'{CKPT_DIR}/plots/preprocessing_samples.png', dpi=100)
+plt.show()
+print('✅ Preprocessing ready!')
+class BrightnessMasking:
+    def __init__(self, num_patches=2, radius_range=(5,25), intensity=0.4):
+        self.num_patches, self.radius_range, self.intensity = num_patches, radius_range, intensity
+    def __call__(self, image):
+        img = image.copy().astype(np.float32)
+        h, w = img.shape[:2]
+        for _ in range(self.num_patches):
+            cx, cy = np.random.randint(0,w), np.random.randint(0,h)
+            r = np.random.randint(*self.radius_range)
+            mask = np.zeros((h,w), dtype=np.float32)
+            cv2.circle(mask, (cx,cy), r, 1.0, -1)
+            mask = cv2.GaussianBlur(mask, (11,11), 0)
+            img -= mask[:,:,None] * self.intensity * 255
+        return np.clip(img, 0, 255).astype(np.uint8)
+
+class ContrastEnhancementAug:
+    def __init__(self, alpha_range=(0.8,1.4), beta_range=(-20,20)):
+        self.alpha_range, self.beta_range = alpha_range, beta_range
+    def __call__(self, image):
+        a = np.random.uniform(*self.alpha_range)
+        b = np.random.uniform(*self.beta_range)
+        return np.clip(a * image.astype(np.float32) + b, 0, 255).astype(np.uint8)
+
+class LocalBlurPatch:
+    def __init__(self, num_patches=1, patch_size_range=(15,40), blur_sigma_range=(2,5)):
+        self.num_patches, self.patch_size_range, self.blur_sigma_range = num_patches, patch_size_range, blur_sigma_range
+    def __call__(self, image):
+        img = image.copy()
+        h, w = img.shape[:2]
+        for _ in range(self.num_patches):
+            ps = np.random.randint(*self.patch_size_range)
+            x1, y1 = np.random.randint(0,max(1,w-ps)), np.random.randint(0,max(1,h-ps))
+            sigma = np.random.uniform(*self.blur_sigma_range)
+            ksize = int(sigma*3)*2+1
+            img[y1:y1+ps,x1:x1+ps] = cv2.GaussianBlur(img[y1:y1+ps,x1:x1+ps], (ksize,ksize), sigma)
+        return img
+
+class NoiseInjection:
+    def __init__(self, std_range=(3,10)):
+        self.std_range = std_range
+    def __call__(self, image):
+        std = np.random.uniform(*self.std_range)
+        return np.clip(image.astype(np.float32) + np.random.normal(0,std,image.shape), 0, 255).astype(np.uint8)
+
+class GanLikeAugmentation:
+    def __init__(self, p=0.5):
+        self.p = p
+        self.augmentors = [BrightnessMasking(), ContrastEnhancementAug(), LocalBlurPatch(), NoiseInjection()]
+    def __call__(self, image):
+        for aug in self.augmentors:
+            if np.random.random() < self.p:
+                image = aug(image)
+        return image
+
+# Visual test
+s = preprocess_image(str(sample_images[0]), CONFIG['target_size'])
+fig, axes = plt.subplots(1, 5, figsize=(18, 4))
+fig.suptitle('GAN-Like Augmentations', fontsize=13, fontweight='bold')
+for ax, img, title in zip(axes,
+    [s, BrightnessMasking()(s.copy()), ContrastEnhancementAug()(s.copy()),
+     LocalBlurPatch()(s.copy()), NoiseInjection()(s.copy())],
+    ['Original','Brightness\nMask','Contrast\nEnhance','Local\nBlur','Noise\nInject']):
+    ax.imshow(img); ax.set_title(title, fontsize=10); ax.axis('off')
+plt.tight_layout()
+plt.savefig(f'{CKPT_DIR}/plots/augmentation_samples.png', dpi=100)
+plt.show()
+print('✅ Augmentation ready!')
+def to_ordinal_label(diagnosis, num_classes=5):
+    label = torch.zeros(num_classes-1, dtype=torch.float32)
+    label[:diagnosis] = 1.0
+    return label
+
+def from_ordinal_label(pred):
+    return (pred >= 0.5).sum(dim=-1).long()
+
+def get_transforms(split='train'):
+    norm = transforms.Normalize(mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225])
+    if split == 'train':
+        return transforms.Compose([
+            transforms.ToPILImage(),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomVerticalFlip(),
+            transforms.RandomRotation(10),
+            transforms.ColorJitter(brightness=0.15, contrast=0.15),
+            transforms.ToTensor(), norm,
+        ])
+    return transforms.Compose([transforms.ToPILImage(), transforms.ToTensor(), norm])
+
+class DRDataset(Dataset):
+    def __init__(self, img_dir, csv_path, split='train', augment=True):
+        self.img_dir   = Path(img_dir)
+        self.df        = pd.read_csv(csv_path)
+        self.split     = split
+        self.transform = get_transforms(split)
+        self.gan_aug   = GanLikeAugmentation(p=0.4) if (augment and split=='train') else None
+
+    def __len__(self): return len(self.df)
+
+    def __getitem__(self, idx):
+        row      = self.df.iloc[idx]
+        img_path = self.img_dir / f"{row['id_code']}.png"
+        image    = preprocess_image(str(img_path), CONFIG['target_size'])
+        if self.gan_aug:
+            image = self.gan_aug(image)
+        return self.transform(image), to_ordinal_label(int(row['diagnosis'])), int(row['diagnosis'])
+
+train_loader = DataLoader(
+    DRDataset(TRAIN_IMG, TRAIN_CSV, 'train', augment=True),
+    batch_size=CONFIG['batch_size'], shuffle=True,
+    num_workers=0, pin_memory=True, drop_last=True
+)
+val_loader = DataLoader(
+    DRDataset(VAL_IMG, VAL_CSV, 'val', augment=False),
+    batch_size=CONFIG['batch_size'], shuffle=False,
+    num_workers=0, pin_memory=True
+)
+test_loader = DataLoader(
+    DRDataset(TEST_IMG, TEST_CSV, 'test', augment=False),
+    batch_size=CONFIG['batch_size'], shuffle=False,
+    num_workers=0, pin_memory=True
+)
+
+# Class distribution chart
+train_df = pd.read_csv(TRAIN_CSV)
+counts   = train_df['diagnosis'].value_counts().sort_index()
+fig, ax  = plt.subplots(figsize=(8,4))
+bars = ax.bar(['No DR','Mild','Moderate','Severe','Prolif.'], counts.values,
+               color=['#2196F3','#4CAF50','#FF9800','#F44336','#9C27B0'])
+for bar, val in zip(bars, counts.values):
+    ax.text(bar.get_x()+bar.get_width()/2, bar.get_height()+5, str(val), ha='center', fontsize=10, fontweight='bold')
+ax.set_title('Training Set Class Distribution', fontsize=13, fontweight='bold')
+ax.set_ylabel('Count')
+plt.tight_layout()
+plt.savefig(f'{CKPT_DIR}/plots/class_distribution.png', dpi=100)
+plt.show()
+
+print(f'✅ Dataset ready!')
+print(f'   Train: {len(train_loader.dataset)} | Val: {len(val_loader.dataset)} | Test: {len(test_loader.dataset)}')
+print(f'\nOrdinal encoding:')
+for g in range(5):
+    print(f'  Grade {g} → {to_ordinal_label(g).tolist()}')
+class PatchEmbedding(nn.Module):
+    """CNN feature map → transformer token sequence."""
+    def __init__(self, in_channels, embed_dim):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv2d(in_channels, embed_dim, kernel_size=1),
+            nn.BatchNorm2d(embed_dim),
+        )
+    def forward(self, x):
+        x = self.proj(x)                          # (B, embed_dim, H, W)
+        B, E, H, W = x.shape
+        return x.flatten(2).transpose(1, 2)       # (B, H*W, embed_dim)
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, num_patches, embed_dim, dropout=0.1):
+        super().__init__()
+        self.pos_embed = nn.Parameter(torch.randn(1, num_patches, embed_dim) * 0.02)
+        self.dropout   = nn.Dropout(dropout)
+    def forward(self, x):
+        return self.dropout(x + self.pos_embed)
+
+class TransformerEncoderBlock(nn.Module):
+    def __init__(self, embed_dim, num_heads, mlp_ratio=2.0, dropout=0.1):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.attn  = nn.MultiheadAttention(embed_dim, num_heads, dropout=dropout, batch_first=True)
+        self.norm2 = nn.LayerNorm(embed_dim)
+        mlp_dim    = int(embed_dim * mlp_ratio)
+        self.ffn   = nn.Sequential(
+            nn.Linear(embed_dim, mlp_dim), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(mlp_dim, embed_dim), nn.Dropout(dropout),
+        )
+    def forward(self, x):
+        n = self.norm1(x)
+        a, _ = self.attn(n, n, n)
+        x = x + a
+        return x + self.ffn(self.norm2(x))
+
+class OrdinalRegressionHead(nn.Module):
+    """
+    NOVELTY: Models P(Y>=k) for k=1..4
+    Encodes disease progression rather than independent classes.
+    """
+    def __init__(self, in_features, num_classes=5, dropout=0.3):
+        super().__init__()
+        self.shared = nn.Sequential(
+            nn.LayerNorm(in_features),
+            nn.Linear(in_features, 256), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(256, 128),         nn.GELU(), nn.Dropout(dropout),
+        )
+        self.thresholds = nn.Linear(128, num_classes - 1)
+    def forward(self, x):
+        return self.thresholds(self.shared(x))
+
+# ── CNN Baseline (EfficientNet-B0) ────────────────
+class CNNBaseline(nn.Module):
+    """
+    EfficientNet-B0 backbone:
+    - ~5.3M params  (B3 had 12M)
+    - Works well at 224×224
+    """
+    def __init__(self, num_classes=5, dropout=0.3):
+        super().__init__()
+        effnet        = efficientnet_b0(weights=EfficientNet_B0_Weights.IMAGENET1K_V1)
+        self.backbone = effnet.features   # output: (B, 1280, 7, 7) for 224×224
+        self.pool     = nn.AdaptiveAvgPool2d(1)
+        self.head     = OrdinalRegressionHead(1280, num_classes, dropout)
+    def forward(self, x):
+        return self.head(self.pool(self.backbone(x)).flatten(1))
+
+# ── Hybrid CNN + Transformer ──────────────────────
+class HybridDRModel(nn.Module):
+    """
+    EfficientNet-B0 → 224×224 input → feature map (B,1280,7,7)
+    → PatchEmbed (B,49,256) → 2 Transformer blocks → GAP → Ordinal head
+    
+    Total ~7M params — fits comfortably in 4GB VRAM.
+    """
+    def __init__(self, embed_dim=256, num_heads=4, num_layers=2,
+                 mlp_ratio=2.0, dropout=0.1, num_classes=5):
+        super().__init__()
+        effnet            = efficientnet_b0(weights=EfficientNet_B0_Weights.IMAGENET1K_V1)
+        self.cnn_backbone = effnet.features   # (B,1280,7,7) for 224×224
+        num_patches       = 7 * 7             # 49 patches
+        self.patch_embed  = PatchEmbedding(1280, embed_dim)
+        self.pos_encode   = PositionalEncoding(num_patches, embed_dim, dropout)
+        self.transformer  = nn.ModuleList([
+            TransformerEncoderBlock(embed_dim, num_heads, mlp_ratio, dropout)
+            for _ in range(num_layers)
+        ])
+        self.norm = nn.LayerNorm(embed_dim)
+        self.head = OrdinalRegressionHead(embed_dim, num_classes, dropout=0.3)
+        self._init_weights()
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None: nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.ones_(m.weight); nn.init.zeros_(m.bias)
+
+    def freeze_cnn(self):
+        for p in self.cnn_backbone.parameters(): p.requires_grad = False
+        print('🔒 CNN backbone FROZEN')
+
+    def unfreeze_cnn_last_block(self):
+        # EfficientNet-B0 features: blocks 0-8; unfreeze block 8 (last)
+        for p in self.cnn_backbone.parameters():    p.requires_grad = False
+        for p in self.cnn_backbone[8].parameters(): p.requires_grad = True
+        print('🔓 CNN last block UNFROZEN (block 8)')
+
+    def forward(self, x):
+        feat   = self.cnn_backbone(x)          # (B,1280,7,7)
+        tokens = self.patch_embed(feat)         # (B,49,256)
+        tokens = self.pos_encode(tokens)
+        for block in self.transformer:
+            tokens = block(tokens)
+        pooled = self.norm(tokens).mean(dim=1) # (B,256)
+        return self.head(pooled)               # (B,4)
+
+# ── Quick VRAM test ───────────────────────────────
+if device.type == 'cuda':
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_allocated() / 1e6
+
+test_model = HybridDRModel(
+    embed_dim=CONFIG['embed_dim'], num_heads=CONFIG['num_heads'],
+    num_layers=CONFIG['num_layers']
+).to(device)
+
+x_test = torch.randn(CONFIG['batch_size'], 3, CONFIG['target_size'], CONFIG['target_size']).to(device)
+with torch.no_grad():
+    with autocast():
+        out = test_model(x_test)
+
+total     = sum(p.numel() for p in test_model.parameters())
+trainable = sum(p.numel() for p in test_model.parameters() if p.requires_grad)
+
+print('✅ Model ready!')
+print(f'   Input:            {x_test.shape}')
+print(f'   Output logits:    {out.shape}  (4 ordinal thresholds)')
+print(f'   Total params:     {total/1e6:.2f}M')
+print(f'   Trainable params: {trainable/1e6:.2f}M')
+if device.type == 'cuda':
+    used = torch.cuda.memory_allocated() / 1e6
+    print(f'   VRAM used:        {used:.0f} MB / {torch.cuda.get_device_properties(0).total_memory/1e6:.0f} MB')
+
+del test_model, x_test, out
+torch.cuda.empty_cache()
+class OrdinalFocalLoss(nn.Module):
+    def __init__(self, alpha=None, gamma=2.0):
+        super().__init__()
+        self.gamma = gamma
+        if alpha is None:
+            freqs = torch.tensor([1805., 370., 999., 193., 295.])
+            alpha = 1.0 / (freqs / freqs.sum())
+            alpha = alpha / alpha.sum()
+        self.register_buffer('alpha', alpha)
+    def forward(self, logits, ordinal_targets):
+        probs   = torch.sigmoid(logits)
+        bce     = F.binary_cross_entropy_with_logits(logits, ordinal_targets, reduction='none')
+        p_t     = torch.where(ordinal_targets == 1, probs, 1 - probs)
+        focal_w = (1 - p_t) ** self.gamma
+        int_cls = ordinal_targets.sum(dim=1).long()
+        alpha_w = self.alpha[int_cls].unsqueeze(1).to(logits.device)
+        return (alpha_w * focal_w * bce).mean()
+
+class SmoothedOrdinalLoss(nn.Module):
+    def __init__(self, epsilon=0.1, gamma=2.0):
+        super().__init__()
+        self.epsilon = epsilon
+        self.base    = OrdinalFocalLoss(gamma=gamma)
+    def forward(self, logits, ordinal_targets):
+        return self.base(logits, ordinal_targets * (1-self.epsilon) + self.epsilon/2)
+
+print('✅ Loss functions ready!')
+def compute_metrics(y_true, y_pred):
+    return {
+        'accuracy' : accuracy_score(y_true, y_pred),
+        'precision': precision_score(y_true, y_pred, average='macro', zero_division=0),
+        'recall'   : recall_score(y_true, y_pred, average='macro', zero_division=0),
+        'f1'       : f1_score(y_true, y_pred, average='macro', zero_division=0),
+        'qwk'      : cohen_kappa_score(y_true, y_pred, weights='quadratic'),
+    }
+
+def plot_confusion_matrix(y_true, y_pred, title='', save_path=None):
+    cm, cm_norm = confusion_matrix(y_true, y_pred), None
+    cm_norm = cm.astype(float) / cm.sum(axis=1, keepdims=True)
+    labels  = ['No DR','Mild','Moderate','Severe','Prolif.']
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig.suptitle(title, fontsize=13, fontweight='bold')
+    sns.heatmap(cm,      annot=True, fmt='d',    cmap='Blues', ax=axes[0], xticklabels=labels, yticklabels=labels)
+    sns.heatmap(cm_norm, annot=True, fmt='.2f',  cmap='Blues', ax=axes[1], xticklabels=labels, yticklabels=labels)
+    for ax, t in zip(axes, ['Counts','Normalized']):
+        ax.set_title(t); ax.set_ylabel('True'); ax.set_xlabel('Predicted')
+    plt.tight_layout()
+    if save_path: plt.savefig(save_path, dpi=120)
+    plt.show(); plt.close()
+
+def plot_ordinal_probs(probs, y_true, save_path=None):
+    fig, ax = plt.subplots(figsize=(8,5))
+    for cls, (label, color) in enumerate(zip(
+        ['No DR','Mild','Moderate','Severe','Proliferative'],
+        ['#2196F3','#4CAF50','#FF9800','#F44336','#9C27B0']
+    )):
+        mask = y_true == cls
+        if mask.sum() == 0: continue
+        ax.plot(range(1,5), probs[mask].mean(axis=0), marker='o', label=label, color=color, linewidth=2)
+    ax.set_xlabel('Threshold k'); ax.set_ylabel('Mean P(Y≥k)')
+    ax.set_title('Ordinal Threshold Probabilities\n(validates progression learning)')
+    ax.set_xticks(range(1,5))
+    ax.set_xticklabels(['≥Mild','≥Moderate','≥Severe','≥Prolif.'])
+    ax.legend(); ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    if save_path: plt.savefig(save_path, dpi=120)
+    plt.show(); plt.close()
+
+@torch.no_grad()
+def evaluate_model(model, loader, save_dir=None):
+    model.eval()
+    all_preds, all_targets, all_probs = [], [], []
+    for images, ord_labels, int_labels in loader:
+        images = images.to(device)
+        with autocast():
+            logits = model(images)
+        probs = torch.sigmoid(logits).cpu().float().numpy()
+        preds = from_ordinal_label(torch.sigmoid(logits).cpu().float()).numpy()
+        all_probs.extend(probs); all_preds.extend(preds); all_targets.extend(int_labels.numpy())
+    y_true, y_pred, probs = np.array(all_targets), np.array(all_preds), np.array(all_probs)
+    metrics = compute_metrics(y_true, y_pred)
+    print('\n' + '='*50)
+    for k, v in metrics.items():
+        print(f'  {k.capitalize():<12}: {v:.4f}{" ← Primary" if k=="qwk" else ""}')
+    print('\n' + classification_report(y_true, y_pred,
+          target_names=['No DR','Mild','Moderate','Severe','Proliferative'], zero_division=0))
+    if save_dir:
+        plot_confusion_matrix(y_true, y_pred, 'Test Set Confusion Matrix', f'{save_dir}/confusion_matrix.png')
+        plot_ordinal_probs(probs, y_true, f'{save_dir}/ordinal_probs.png')
+    return metrics, y_true, y_pred, probs
+
+print('✅ Evaluation functions ready!')
+def save_checkpoint(model, optimizer, epoch, metrics, path, stage):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    torch.save({'stage': stage, 'epoch': epoch,
+                'model_state': model.state_dict(),
+                'optim_state': optimizer.state_dict(),
+                'metrics': metrics}, path)
+    print(f'  💾 Saved → {path}')
+
+def run_epoch(model, loader, loss_fn, optimizer, scaler, train=True, accum_steps=1):
+    """
+    Gradient accumulation: updates weights every accum_steps batches.
+    Effective batch size = batch_size × accum_steps = 8×4 = 32
+    while VRAM only holds 8 at a time.
+    """
+    model.train() if train else model.eval()
+    total_loss, all_preds, all_targets = 0.0, [], []
+
+    with torch.set_grad_enabled(train):
+        for batch_idx, (images, ord_labels, int_labels) in enumerate(loader):
+            images     = images.to(device, non_blocking=True)
+            ord_labels = ord_labels.to(device, non_blocking=True)
+
+            with autocast():
+                logits = model(images)
+                # Divide loss by accum_steps so gradients are averaged correctly
+                loss   = loss_fn(logits, ord_labels) / accum_steps
+
+            if train:
+                scaler.scale(loss).backward()
+                # Only step optimizer every accum_steps batches
+                if (batch_idx + 1) % accum_steps == 0 or (batch_idx + 1) == len(loader):
+                    scaler.unscale_(optimizer)
+                    nn.utils.clip_grad_norm_(model.parameters(), CONFIG['grad_clip'])
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+
+            total_loss += loss.item() * accum_steps
+            preds = from_ordinal_label(torch.sigmoid(logits).cpu().float())
+            all_preds.extend(preds.numpy())
+            all_targets.extend(int_labels.numpy())
+
+            if train and batch_idx % 30 == 0:
+                vram = torch.cuda.memory_allocated()/1e6 if device.type=='cuda' else 0
+                print(f'    Batch {batch_idx:03d}/{len(loader)} | Loss: {loss.item()*accum_steps:.4f} | VRAM: {vram:.0f}MB', end='\r')
+
+    return total_loss / len(loader), np.array(all_preds), np.array(all_targets)
+
+print('✅ Training loop ready!')
+print(f'   Gradient accumulation steps : {CONFIG["accum_steps"]}')
+print(f'   Effective batch size         : {CONFIG["batch_size"] * CONFIG["accum_steps"]}')
+print('='*60)
+print('STAGE 1: CNN Baseline (EfficientNet-B0 + Ordinal Head)')
+print('='*60)
+torch.cuda.empty_cache()
+
+cnn_model  = CNNBaseline(num_classes=5).to(device)
+loss_fn_s1 = OrdinalFocalLoss().to(device)
+optim_s1   = AdamW(cnn_model.parameters(), lr=CONFIG['stage1_lr'], weight_decay=CONFIG['weight_decay'])
+sched_s1   = CosineAnnealingLR(optim_s1, T_max=CONFIG['stage1_epochs'], eta_min=1e-6)
+scaler_s1  = GradScaler()
+
+best_qwk_s1, best_ckpt_s1, history_s1 = -1.0, f'{CKPT_DIR}/stage1_best.pth', []
+
+for epoch in range(1, CONFIG['stage1_epochs']+1):
+    t0 = time.time()
+    tr_loss, tr_preds, tr_tgt = run_epoch(cnn_model, train_loader, loss_fn_s1, optim_s1, scaler_s1, True,  CONFIG['accum_steps'])
+    va_loss, va_preds, va_tgt = run_epoch(cnn_model, val_loader,   loss_fn_s1, optim_s1, scaler_s1, False, 1)
+    sched_s1.step()
+    tr_m, va_m = compute_metrics(tr_tgt, tr_preds), compute_metrics(va_tgt, va_preds)
+    print(f'Ep {epoch:02d}/{CONFIG["stage1_epochs"]} | '
+          f'Tr Loss:{tr_loss:.4f} QWK:{tr_m["qwk"]:.4f} | '
+          f'Va Loss:{va_loss:.4f} QWK:{va_m["qwk"]:.4f} | {time.time()-t0:.0f}s')
+    history_s1.append({'epoch':epoch,'val_qwk':va_m['qwk'],'val_loss':va_loss,'train_qwk':tr_m['qwk'],'train_loss':tr_loss})
+    if va_m['qwk'] > best_qwk_s1:
+        best_qwk_s1 = va_m['qwk']
+        save_checkpoint(cnn_model, optim_s1, epoch, va_m, best_ckpt_s1, 1)
+    torch.cuda.empty_cache()   # Free VRAM between epochs
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4))
+eps = [h['epoch'] for h in history_s1]
+ax1.plot(eps,[h['train_loss'] for h in history_s1],label='Train',color='#2196F3')
+ax1.plot(eps,[h['val_loss']   for h in history_s1],label='Val',  color='#F44336')
+ax1.set_title('Stage 1 Loss'); ax1.legend(); ax1.grid(alpha=0.3)
+ax2.plot(eps,[h['train_qwk'] for h in history_s1],label='Train',color='#2196F3')
+ax2.plot(eps,[h['val_qwk']   for h in history_s1],label='Val',  color='#F44336')
+ax2.set_title('Stage 1 QWK'); ax2.legend(); ax2.grid(alpha=0.3)
+plt.suptitle('Stage 1: CNN Baseline', fontweight='bold')
+plt.tight_layout(); plt.savefig(f'{CKPT_DIR}/plots/stage1_curves.png', dpi=100); plt.show()
+print(f'\n✅ Stage 1 done! Best Val QWK: {best_qwk_s1:.4f}')
+print('='*60)
+print('STAGE 2: Hybrid — Transformer Only (CNN Frozen)')
+print('='*60)
+torch.cuda.empty_cache()
+
+hybrid_model = HybridDRModel(
+    embed_dim=CONFIG['embed_dim'],
+    num_heads=CONFIG['num_heads'],
+    num_layers=CONFIG['num_layers']
+).to(device)
+
+# ── Clean weight transfer ──────────────────────────
+cnn_ckpt     = torch.load(best_ckpt_s1, map_location=device)
+cnn_state    = cnn_ckpt['model_state']
+hybrid_state = hybrid_model.state_dict()
+
+transferred = 0
+for key, val in cnn_state.items():
+    mapped = key.replace('backbone.', 'cnn_backbone.')
+    if mapped in hybrid_state and hybrid_state[mapped].shape == val.shape:
+        hybrid_state[mapped] = val.clone()
+        transferred += 1
+hybrid_model.load_state_dict(hybrid_state, strict=True)
+
+sample_key = [k for k in cnn_state.keys() if 'backbone' in k][0]
+mapped_key  = sample_key.replace('backbone.', 'cnn_backbone.')
+match = torch.allclose(
+    hybrid_model.state_dict()[mapped_key].cpu(),
+    cnn_state[sample_key].cpu()
+)
+print(f'  ✅ Transferred : {transferred} tensors')
+print(f'  🔍 Weight transfer verified: {match}')
+
+hybrid_model.freeze_cnn()
+trainable   = [p for p in hybrid_model.parameters() if p.requires_grad]
+print(f'  Trainable params: {sum(p.numel() for p in trainable)/1e6:.2f}M')
+
+# ── Weighted sampler to fix class collapse ─────────
+from torch.utils.data import WeightedRandomSampler
+
+train_df    = pd.read_csv(TRAIN_CSV)
+labels      = train_df['diagnosis'].values
+class_counts= np.bincount(labels)
+print(f'\n  Class counts: {dict(enumerate(class_counts))}')
+
+# Each sample gets weight = 1 / frequency of its class
+# Minority classes (grade 3,4) get much higher sampling probability
+sample_weights = np.array([1.0 / class_counts[l] for l in labels])
+sample_weights = torch.tensor(sample_weights, dtype=torch.float)
+
+sampler = WeightedRandomSampler(
+    weights     = sample_weights,
+    num_samples = len(sample_weights),
+    replacement = True
+)
+
+# Rebuild train loader WITH sampler (no shuffle — sampler handles it)
+train_loader_balanced = DataLoader(
+    DRDataset(TRAIN_IMG, TRAIN_CSV, 'train', augment=True),
+    batch_size  = CONFIG['batch_size'],
+    sampler     = sampler,          # ← Balanced sampling
+    num_workers = 0,
+    pin_memory  = True,
+    drop_last   = True
+)
+print(f'  ✅ Balanced DataLoader created')
+
+# Verify balance — sample one batch and check label distribution
+sample_batch = next(iter(train_loader_balanced))
+sample_labels = sample_batch[2].numpy()
+unique, counts = np.unique(sample_labels, return_counts=True)
+print(f'  Sample batch distribution: {dict(zip(unique.tolist(), counts.tolist()))}')
+print(f'  (Should show multiple classes, not just 0s)')
+
+# ── Stronger loss with higher gamma ───────────────
+class BalancedOrdinalLoss(nn.Module):
+    """
+    Stronger focal loss with gamma=3 and manually
+    boosted weights for minority classes.
+    """
+    def __init__(self, gamma=3.0):
+        super().__init__()
+        self.gamma = gamma
+        # Heavily upweight minority classes
+        counts = torch.tensor([1805., 370., 999., 193., 295.])
+        alpha  = (counts.sum() / (len(counts) * counts)) # inverse freq
+        alpha  = alpha / alpha.sum() * len(counts)       # normalize
+        self.register_buffer('alpha', alpha)
+        print(f'  Loss class weights: {[f"{w:.3f}" for w in alpha.tolist()]}')
+
+    def forward(self, logits, ordinal_targets):
+        probs   = torch.sigmoid(logits)
+        bce     = F.binary_cross_entropy_with_logits(
+                      logits, ordinal_targets, reduction='none')
+        p_t     = torch.where(ordinal_targets == 1, probs, 1 - probs)
+        focal_w = (1 - p_t) ** self.gamma
+        int_cls = ordinal_targets.sum(dim=1).long()
+        alpha_w = self.alpha[int_cls].unsqueeze(1).to(logits.device)
+        return (alpha_w * focal_w * bce).mean()
+
+loss_fn_s2 = BalancedOrdinalLoss(gamma=3.0).to(device)
+
+# ── Optimizer ──────────────────────────────────────
+optim_s2 = AdamW(trainable, lr=3e-4, weight_decay=CONFIG['weight_decay'])
+sched_s2 = CosineAnnealingLR(optim_s2, T_max=CONFIG['stage2_epochs'], eta_min=1e-5)
+scaler_s2 = GradScaler()
+
+best_qwk_s2, best_ckpt_s2, history_s2 = -1.0, f'{CKPT_DIR}/stage2_best.pth', []
+
+for epoch in range(1, CONFIG['stage2_epochs']+1):
+    t0 = time.time()
+
+    # Use balanced loader for training
+    tr_loss, tr_preds, tr_tgt = run_epoch(
+        hybrid_model, train_loader_balanced,
+        loss_fn_s2, optim_s2, scaler_s2, True, CONFIG['accum_steps'])
+
+    # Use normal val loader for evaluation
+    va_loss, va_preds, va_tgt = run_epoch(
+        hybrid_model, val_loader,
+        loss_fn_s2, optim_s2, scaler_s2, False, 1)
+
+    sched_s2.step()
+    tr_m = compute_metrics(tr_tgt, tr_preds)
+    va_m = compute_metrics(va_tgt, va_preds)
+
+    # Prediction distribution — key diagnostic
+    unique, counts = np.unique(tr_preds, return_counts=True)
+    dist = {int(u): int(c) for u, c in zip(unique, counts)}
+
+    print(f'Ep {epoch:02d}/{CONFIG["stage2_epochs"]} | '
+          f'Tr Loss:{tr_loss:.4f} QWK:{tr_m["qwk"]:.4f} | '
+          f'Va Loss:{va_loss:.4f} QWK:{va_m["qwk"]:.4f} | '
+          f'Dist:{dist} | {time.time()-t0:.0f}s')
+
+    history_s2.append({
+        'epoch': epoch, 'val_qwk': va_m['qwk'], 'val_loss': va_loss,
+        'train_qwk': tr_m['qwk'], 'train_loss': tr_loss
+    })
+    if va_m['qwk'] > best_qwk_s2:
+        best_qwk_s2 = va_m['qwk']
+        save_checkpoint(hybrid_model, optim_s2, epoch, va_m, best_ckpt_s2, 2)
+    torch.cuda.empty_cache()
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4))
+eps = [h['epoch'] for h in history_s2]
+ax1.plot(eps, [h['train_loss'] for h in history_s2], label='Train', color='#4CAF50')
+ax1.plot(eps, [h['val_loss']   for h in history_s2], label='Val',   color='#F44336')
+ax1.set_title('Stage 2 Loss'); ax1.legend(); ax1.grid(alpha=0.3)
+ax2.plot(eps, [h['train_qwk'] for h in history_s2], label='Train', color='#4CAF50')
+ax2.plot(eps, [h['val_qwk']   for h in history_s2], label='Val',   color='#F44336')
+ax2.set_title('Stage 2 QWK'); ax2.legend(); ax2.grid(alpha=0.3)
+plt.suptitle('Stage 2: Hybrid (CNN Frozen)', fontweight='bold')
+plt.tight_layout()
+plt.savefig(f'{CKPT_DIR}/plots/stage2_curves.png', dpi=100)
+plt.show()
+print(f'\n✅ Stage 2 done! Best Val QWK: {best_qwk_s2:.4f}')
+print('='*60)
+print('STAGE 3: Fine-Tuning with Differential Learning Rates')
+print('='*60)
+torch.cuda.empty_cache()
+
+# Load best Stage 2 weights
+ckpt = torch.load(best_ckpt_s2, map_location=device)
+hybrid_model.load_state_dict(ckpt['model_state'])
+hybrid_model.unfreeze_cnn_last_block()
+
+cnn_params   = list(hybrid_model.cnn_backbone[8].parameters())
+other_params = [p for n, p in hybrid_model.named_parameters()
+                if not n.startswith('cnn_backbone.8') and p.requires_grad]
+
+print(f'  CNN last block params : {sum(p.numel() for p in cnn_params)/1e6:.2f}M')
+print(f'  Transformer params    : {sum(p.numel() for p in other_params)/1e6:.2f}M')
+
+# ── Use balanced loader (same as Stage 2) ──────────
+# train_loader_balanced was created in Cell 12 — reusing it here
+print(f'  Using balanced sampler: ✅')
+
+# ── Balanced loss (same as Stage 2) ───────────────
+loss_fn_s3 = BalancedOrdinalLoss(gamma=3.0).to(device)
+
+# ── Differential LRs ──────────────────────────────
+optim_s3 = AdamW([
+    {'params': cnn_params,   'lr': CONFIG['stage3_lr_cnn'],    'name': 'cnn_last_block'},
+    {'params': other_params, 'lr': CONFIG['stage3_lr_trans'],   'name': 'transformer_head'},
+], weight_decay=CONFIG['weight_decay'])
+sched_s3  = CosineAnnealingLR(optim_s3, T_max=CONFIG['stage3_epochs'], eta_min=1e-7)
+scaler_s3 = GradScaler()
+
+best_qwk_s3, best_ckpt_s3, history_s3 = -1.0, f'{CKPT_DIR}/stage3_best.pth', []
+
+for epoch in range(1, CONFIG['stage3_epochs']+1):
+    t0 = time.time()
+
+    # ← balanced loader here too
+    tr_loss, tr_preds, tr_tgt = run_epoch(
+        hybrid_model, train_loader_balanced,
+        loss_fn_s3, optim_s3, scaler_s3, True, CONFIG['accum_steps'])
+    va_loss, va_preds, va_tgt = run_epoch(
+        hybrid_model, val_loader,
+        loss_fn_s3, optim_s3, scaler_s3, False, 1)
+
+    sched_s3.step()
+    tr_m = compute_metrics(tr_tgt, tr_preds)
+    va_m = compute_metrics(va_tgt, va_preds)
+
+    unique, counts = np.unique(tr_preds, return_counts=True)
+    dist = {int(u): int(c) for u, c in zip(unique, counts)}
+
+    print(f'Ep {epoch:02d}/{CONFIG["stage3_epochs"]} | '
+          f'Tr Loss:{tr_loss:.4f} QWK:{tr_m["qwk"]:.4f} | '
+          f'Va Loss:{va_loss:.4f} QWK:{va_m["qwk"]:.4f} | '
+          f'Dist:{dist} | {time.time()-t0:.0f}s')
+
+    history_s3.append({
+        'epoch': epoch, 'val_qwk': va_m['qwk'], 'val_loss': va_loss,
+        'train_qwk': tr_m['qwk'], 'train_loss': tr_loss
+    })
+    if va_m['qwk'] > best_qwk_s3:
+        best_qwk_s3 = va_m['qwk']
+        save_checkpoint(hybrid_model, optim_s3, epoch, va_m, best_ckpt_s3, 3)
+    torch.cuda.empty_cache()
+
+# Combined QWK curve
+fig, ax = plt.subplots(figsize=(13, 5))
+offset = 0
+for label, hist, color in [
+    ('Stage 1', history_s1, '#2196F3'),
+    ('Stage 2', history_s2, '#4CAF50'),
+    ('Stage 3', history_s3, '#FF9800')
+]:
+    eps = [h['epoch'] + offset for h in hist]
+    ax.plot(eps, [h['val_qwk'] for h in hist],
+            label=label, color=color, linewidth=2, marker='.')
+    offset = eps[-1]
+ax.set_xlabel('Epoch'); ax.set_ylabel('Val QWK')
+ax.set_title('QWK Across All 3 Stages', fontsize=13, fontweight='bold')
+ax.legend(); ax.grid(alpha=0.3)
+plt.tight_layout()
+plt.savefig(f'{CKPT_DIR}/plots/all_stages_qwk.png', dpi=100)
+plt.show()
+print(f'\n✅ Stage 3 done! Best Val QWK: {best_qwk_s3:.4f}')
+print('='*60)
+print('FINAL TEST SET EVALUATION')
+print('='*60)
+torch.cuda.empty_cache()
+
+final_model = HybridDRModel(
+    embed_dim=CONFIG['embed_dim'], num_heads=CONFIG['num_heads'], num_layers=CONFIG['num_layers']
+).to(device)
+final_model.load_state_dict(torch.load(best_ckpt_s3, map_location=device)['model_state'])
+
+metrics, y_true, y_pred, probs = evaluate_model(final_model, test_loader, save_dir=f'{CKPT_DIR}/plots')
+print(f'\n✅ Results saved to {CKPT_DIR}/plots/')
+class GradCAM:
+    def __init__(self, model):
+        self.model = model; self.model.eval()
+        self.gradients = self.activations = None
+        tl = model.cnn_backbone[8]
+        tl.register_forward_hook(lambda m,i,o: setattr(self,'activations',o.detach()))
+        tl.register_full_backward_hook(lambda m,gi,go: setattr(self,'gradients',go[0].detach()))
+
+    def generate(self, tensor, target_class=None):
+        self.model.zero_grad()
+        logits = self.model(tensor)
+        pred   = from_ordinal_label(torch.sigmoid(logits[0]).unsqueeze(0).cpu().float()).item()
+        if target_class is None: target_class = pred
+        score  = logits[0, :target_class].sum() if target_class > 0 else -logits[0, 0]
+        self.model.zero_grad(); score.backward()
+        weights = self.gradients.mean(dim=[2,3], keepdim=True)
+        cam     = torch.relu((weights * self.activations).sum(dim=1)).squeeze().cpu().numpy()
+        if cam.max() > cam.min(): cam = (cam - cam.min()) / (cam.max() - cam.min())
+        return cam, pred
+
+    def overlay(self, img_np, cam, alpha=0.4):
+        h, w   = img_np.shape[:2]
+        cam_u8 = (cv2.resize(cam, (w,h)) * 255).astype(np.uint8)
+        heat   = cv2.cvtColor(cv2.applyColorMap(cam_u8, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
+        return (alpha * heat + (1-alpha) * img_np).astype(np.uint8)
+
+GRADE_NAMES = {0:'No DR',1:'Mild DR',2:'Moderate DR',3:'Severe DR',4:'Proliferative DR'}
+grad_cam    = GradCAM(final_model)
+tf_val      = get_transforms('val')
+test_df     = pd.read_csv(TEST_CSV)
+
+fig = plt.figure(figsize=(14, 3*5))
+fig.suptitle('Grad-CAM: Model Attention on Retinal Regions', fontsize=13, fontweight='bold')
+gs  = gridspec.GridSpec(5, 3, figure=fig, wspace=0.05, hspace=0.35)
+
+for row, grade in enumerate(range(5)):
+    subset = test_df[test_df['diagnosis'] == grade]
+    if len(subset) == 0: continue
+    s        = subset.sample(1, random_state=42).iloc[0]
+    img_path = Path(TEST_IMG) / f"{s['id_code']}.png"
+    img_np   = preprocess_image(str(img_path), CONFIG['target_size'])
+    tensor   = tf_val(img_np).unsqueeze(0).to(device)
+    with torch.enable_grad():
+        cam, pred = grad_cam.generate(tensor)
+    overlay = grad_cam.overlay(img_np, cam)
+    for col, (data, title) in enumerate([
+        (img_np,                   f'Original\nTrue: {GRADE_NAMES[grade]}'),
+        (overlay,                  f'Grad-CAM\nPred: {GRADE_NAMES[pred]}'),
+        (cv2.resize(cam,(CONFIG['target_size'],CONFIG['target_size'])), 'Heatmap'),
+    ]):
+        ax = fig.add_subplot(gs[row, col])
+        if col == 2:
+            im = ax.imshow(data, cmap='jet', vmin=0, vmax=1)
+            plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        else:
+            ax.imshow(data)
+        ax.set_title(title, fontsize=9); ax.axis('off')
+
+plt.savefig(f'{CKPT_DIR}/gradcam/gradcam_all_grades.png', dpi=130, bbox_inches='tight')
+plt.show()
+print(f'✅ Grad-CAM saved!')
+print('\n' + '█'*60)
+print('  FINAL RESULTS SUMMARY')
+print('█'*60)
+print(f'  Test Accuracy  : {metrics["accuracy"]:.4f}')
+print(f'  Test Precision : {metrics["precision"]:.4f}')
+print(f'  Test Recall    : {metrics["recall"]:.4f}')
+print(f'  Test F1-Score  : {metrics["f1"]:.4f}')
+print(f'  Test QWK       : {metrics["qwk"]:.4f}  ← Primary Metric')
+print('─'*60)
+print(f'  Stage 1 best val QWK : {best_qwk_s1:.4f}')
+print(f'  Stage 2 best val QWK : {best_qwk_s2:.4f}')
+print(f'  Stage 3 best val QWK : {best_qwk_s3:.4f}')
+print('─'*60)
+print(f'  Checkpoints → {CKPT_DIR}/')
+print(f'  Plots       → {CKPT_DIR}/plots/')
+print(f'  Grad-CAM    → {CKPT_DIR}/gradcam/')
+print('█'*60)
